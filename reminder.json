@@ -2,6 +2,10 @@
   "enabled": true,
   "intervalSeconds": 600,
   "message": "시간이 토큰보다 중요합니다. 시간당 생산성과 관련된 수칙을 유념하세요.",
+  "contextThresholds": [
+    { "tokens": 300000, "message": "컨텍스트가 300k에 도달했습니다. 새 작업은 하지 말고 마무리에 집중하세요." },
+    { "tokens": 350000, "message": "컨텍스트가 350k에 도달했습니다. 핸드오프를 작성하세요." }
+  ],
   "busyOnly": true,
   "skipWhenPending": true,
   "includeClock": true,

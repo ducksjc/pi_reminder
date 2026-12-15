@@ -24,8 +24,16 @@
  *     "includeClock": true,
  *     "includeContext": true,
  *     "includeModel": false,
- *     "statusLine": true
+ *     "statusLine": true,
+ *     "contextThresholds": [                 // 컨텍스트 경계 리마인더 (선택)
+ *       { "tokens": 300000, "message": "300k 도달 — 컨텍스트 위생을 점검하세요." },
+ *       { "tokens": 350000, "message": "350k 도달 — 핸드오프를 준비하세요." }
+ *     ]
  *   }
+ *
+ * contextThresholds: 매 런 종료(agent_end)에 ctx.getContextUsage().tokens 를 경계와 비교한다.
+ * 경계를 넘은 임계치는 세션당 1회 발화(triggerTurn:false 라 새 턴/요청 없음), usage 가 경계 아래로
+ * 내려가면(컴팩션 등) 다시 무장한다. tokens 는 null(컴팩션 직후)이면 체크를 건너뛴다.
  *
  * 명령어: /reminder [status|now|on|off|every <초>|msg <text>|mode <context|steer|user>|reload]
  */
@@ -47,6 +55,12 @@ const CONFIG_ENV = "PI_REMINDER_CONFIG";
  * "user"        : 항상 실제 사용자 메시지로 보내 새 턴/큐를 만든다 (토큰 소모 큼).
  */
 export type ReminderMode = "context" | "steer" | "user";
+
+/** 컨텍스트 경계 리마인더: tokens 이상 도달하면 message 를 1회 주입 */
+export interface ContextThreshold {
+	tokens: number;
+	message: string;
+}
 
 interface ReminderConfig {
 	/** reminder 온/오프 */
@@ -70,6 +84,8 @@ interface ReminderConfig {
 	statusLine: boolean;
 	/** tick마다 결과를 짧은 notify로 알려주는지 */
 	notify: boolean;
+	/** 컨텍스트 경계 리마인더 목록 (빈 배열이면 비활성) */
+	contextThresholds: ContextThreshold[];
 	/** true: 스킵("idle ...", "pending messages ...")도 notify 한다. 기본 false = 실제로 주입할 때만 notify. */
 	notifySkipped: boolean;
 }
@@ -88,6 +104,7 @@ const DEFAULTS: ReminderConfig = {
 	statusLine: true,
 	notify: true,
 	notifySkipped: false,
+	contextThresholds: [],
 };
 
 const pad = (n: number, w = 2) => String(n).padStart(w, "0");
@@ -149,6 +166,10 @@ function loadConfig(cwd: string): ReminderConfig {
 		if (!Number.isFinite(cfg.intervalSeconds) || cfg.intervalSeconds <= 0) cfg.intervalSeconds = DEFAULTS.intervalSeconds;
 		if (typeof cfg.message !== "string") cfg.message = DEFAULTS.message;
 		if (cfg.mode !== "context" && cfg.mode !== "steer" && cfg.mode !== "user") cfg.mode = DEFAULTS.mode;
+		if (!Array.isArray(cfg.contextThresholds)) cfg.contextThresholds = [];
+		cfg.contextThresholds = cfg.contextThresholds
+			.filter((t) => t && Number.isFinite(t.tokens) && t.tokens > 0 && typeof t.message === "string" && t.message.trim())
+			.sort((a, b) => a.tokens - b.tokens);
 		cachedPath = path;
 		cachedMtime = mtime;
 		cachedConfig = cfg;
@@ -172,6 +193,8 @@ let lastMode: ReminderMode | undefined;
 /** pi 에 넘겼고 아직 flush 되지 않은 엔트리. turn_end / agent_settled 에서 clear 된다 (한 턴에 하나만). */
 let queuedDraft: ReturnType<typeof makeDraft> | undefined;
 let nextDueAt: number | undefined;
+/** 이미 발화한 경계 토큰값. 세션 시작 시 리셋, usage 가 경계 아래로 내려가면 재무장. */
+const firedThresholds = new Set<number>();
 
 function ctx_notify(msg: string) {
 	try {
@@ -350,6 +373,42 @@ function stopTimer() {
 	nextDueAt = undefined;
 }
 
+/**
+ * agent_end 에서 호출: 현재 usage 가 안 넘은 경계를 넘었으면 그 경계의 message 를 주입한다.
+ * triggerTurn:false 라 새 턴/요청 없음. agent_end 시점에는 런이 아직 active 라(pi 는 _emitAgentSettled 에서야
+ * _isAgentRunActive 를 내림) sendNow 의 busy 분기와 queuedDraft 가드를 타면 두 번째 경계가 새어 나간다 —
+ * 그래서 sendThresholdNow 로 별도 경로를 쓰고, 성공 후에야 fired 표시한다.
+ */
+function checkThresholds(ctx: ExtensionContext) {
+	const cfg = effectiveConfig();
+	if (!cfg.enabled || cfg.contextThresholds.length === 0) return;
+	const u = ctx.getContextUsage();
+	if (!u || u.tokens === null) return; // 컴팩션 직후 등: usage 불명 → 건너뜀
+	for (const t of cfg.contextThresholds) {
+		if (u.tokens >= t.tokens) {
+			if (!firedThresholds.has(t.tokens) && sendThresholdNow(ctx, cfg, t) === "sent") {
+				firedThresholds.add(t.tokens);
+				if (cfg.notify) ctx_notify(`reminder threshold ${t.tokens}: sent`);
+			}
+		} else {
+			firedThresholds.delete(t.tokens); // 경계 아래로 내려갔음 → 다음에 다시 발화 가능
+		}
+	}
+}
+
+/** 경계 주입: queuedDraft 중복 가드 없음 — 한 번에 여러 경계를 넘는 경우 전부 주입해야 한다. */
+function sendThresholdNow(ctx: ExtensionContext, cfg: ReminderConfig, t: ContextThreshold): string {
+	const text = buildText(ctx, { ...cfg, message: t.message });
+	const draft = makeDraft(text, cfg);
+	try {
+		piApi.sendMessage(draft, { triggerTurn: false });
+	} catch (err) {
+		ctx_notify(`reminder threshold send failed: ${(err as Error).message}`);
+		return "failed";
+	}
+	return "sent";
+}
+
 function statusText(cfg: ReminderConfig): string {
 	const lines = [
 		`enabled: ${cfg.enabled}`,
@@ -362,6 +421,7 @@ function statusText(cfg: ReminderConfig): string {
 		`queued (not yet flushed): ${queuedDraft ? "yes — 이번 턴 경계에 붙음" : "no"}`,
 		`last text: ${lastText || "-"}`,
 		`message: ${cfg.message}`,
+		`thresholds: ${cfg.contextThresholds.length ? cfg.contextThresholds.map((t) => `${formatTokens(t.tokens)}${firedThresholds.has(t.tokens) ? " (fired)" : ""}`).join(", ") : "(none)"}`,
 	];
 	return lines.join("\n");
 }
@@ -373,7 +433,17 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		loadConfig(ctx.cwd);
+		firedThresholds.clear();
 		startTimer(ctx, effectiveConfig());
+	});
+
+	// 컨텍스트 경계 리마인더: usage 는 LLM 응답 후에만 갱신되므로 런 종료 시점이 자연스러운 체크 지점이다.
+	pi.on("agent_end", async (_event, ctx) => {
+		try {
+			checkThresholds(ctx);
+		} catch (err) {
+			ctx_notify(`reminder threshold check error: ${(err as Error).message}`);
+		}
 	});
 
 	// 런 시작마다 타이머를 재앵커하면 안 된다 (11-04 실측으로 뒤집힌 지시 — README 의 "재앵커" 항목 참조).
