@@ -66,7 +66,7 @@ pi 의 `sendCustomMessage` 분기 `isStreaming && options?.triggerTurn !== false
 
 주기 리마인더와 병행 동작한다. 경계마다 메세지가 다르다.
 
-- 체크 시점: **매 런 종료(`agent_end`)** 에 `ctx.getContextUsage().tokens` 를 경계와 비교 (usage 는 LLM 응답 후에만 갱신되므로 런 종료 시점이 자연스럽다)
+- 체크 시점: **매 턴 경계(`turn_end`)** 와 런 종료(`agent_end`) 백스톱에서 `ctx.getContextUsage().tokens` 를 경계와 비교. 12-16 이전에는 `agent_end` 뿐이었는데 goal 모드처럼 런이 수십 분~2시간 이어지면 경계 발화가 세션 끝까지 지연되는 결함이 실측되어(17시간 10세션 전사 감사) `turn_end` 로 확장했다. 체크 비용은 902 엔트리 세션에서 0.46ms/회(pi 의 컴팩션 검사가 이미 매 턴 같은 계산을 한다)
 - 경계를 넘고 안 뜬 적이 있으면 그 경계의 `message` 를 주입 (`triggerTurn:false` → **새 턴/요청 없음**)
 - 경계당 **세션당 1회**. usage 가 경계 아래로 내려가면(컴팩션 후 등) 다시 무장된다
 - `tokens` 가 `null`(컴팩션 직후) 이면 건너뜀
@@ -78,6 +78,14 @@ pi 의 `sendCustomMessage` 분기 `isStreaming && options?.triggerTurn !== false
 ```
 T U A T T T A P P    requests=2  reminders=2   ← 20000·30000 오름차순, 마지막 어시스턴트 뒤 경계에 인접
 ```
+
+### 실측 (12-16, turn_end 체크 이후, 경계 15000/50000, goal 모드 단일 런, `pi -p`)
+
+```
+U A T A T P[KJ15] A T A T A T P[KJ50] A.stop    requests=6 (=통제군)  reminders=2
+```
+
+- `P[KJ15]` 는 첫 큰 읽기 직후 턴 경계(추정 18.5k), `P[KJ50]` 는 세 번째 읽기 직후 턴 경계(51k) — **둘 다 런 중간**에 붙었다. 구(舊) 코드라면 두 개가 세션 끝에 몰려 붙었을 자리다 (17시간 감사에서 실측된 결함).
 
 요청 수는 모델 자체 행동분만(리마인더가 새 요청 0건). 세션 재개 런에서 모델이 리마인더를 실제로 보고
 지정 숫자("30000")를 출력 — 주입 메세지가 모델에게 도달함도 확인.
@@ -123,7 +131,7 @@ T U A T T T A P P    requests=2  reminders=2   ← 20000·30000 오름차순, �
 | `display` | `true` | context 모드에서 TUI에 표시할지. `false`면 모델 컨텍스트에만 들어간다 |
 | `intervalSeconds` | `600` (10분) | 주기(초). 정수 권장 (1 미만은 1초로 반올림) |
 | `message` | 위 한국어 문장 | 매 tick마다 함께 넣을 메세지 |
-| `contextThresholds` | `[]` | 컨텍스트 경계 리마인더 배열 (위 섹션 참조). 항목 `{ "tokens": 정수, "message": 문장 }`. 매 런 종료에 usage 비교, 경계당 세션당 1회 주입, 아래로 내려가면 재무장. 새 턴/요청 없음 |
+| `contextThresholds` | `[]` | 컨텍스트 경계 리마인더 배열 (위 섹션 참조). 항목 `{ "tokens": 정수, "message": 문장 }`. 매 턴 경계(및 런 종료)에 usage 비교, 경계당 세션당 1회 주입, 아래로 내려가면 재무장. 새 턴/요청 없음 |
 | `busyOnly` | `true` | **에이전트가 작업 중일 때만** 보낸다. 유휴 tick 은 스킵되므로 런 시작 후 다음 그리드 지점(≤ 주기)에 첫 리마인더가 온다 |
 | `skipWhenPending` | `true` | 이미 대기 중인 steering/follow-up이 있으면 이번 tick 생략 |
 | `includeClock` | `true` | 시각 포함 |
@@ -195,7 +203,8 @@ U A:toolUse1 T P A:stop0      assistant=2  reminderEntry=1   → 마지막 어�
 
 **함정**: `pi --list-models` 는 확장을 로드하지 **않는다** (오류도 출력되지 않음) → 로드 검증에는 print 모드(`pi -p`)를 쓸 것.
 
-**경계 mock** (`audit/mock_threshold.mjs`, 12-15): 11/11 — 경계 아래 미발화 / 경계 통과 1회 발화(`triggerTurn:false`) /
+**경계 mock** (`audit/mock_threshold.mjs`, 12-16): 16/16 — 경계 아래 미발화 / 경계 통과 1회 발화(`triggerTurn:false`) /
 중복 미발화 / 런 active 중(isIdle=false)에도 발화 / `tokens:null` 스킵 / 부분 하향 시 미발화·재무장 / 한 번에 두 경계 동시 발화 /
-`session_start` fired 리셋 / 잘못된 항목(0·문자열·message 없음·null) 필터링. **주의: mock ctx 는 `isIdle: () => false` 로 해야** —
-agent_end 시점에 런이 아직 active 라는 현실(1차 e2e 에서 발견한 queuedDraft 함정)을 반영해야 한다.
+`session_start` fired 리셋 / 잘못된 항목(0·문자열·message 없음·null) 필터링 / **turn_end 런 중간 발화 + agent_end 중복 없음**(12-16). **주의: mock ctx 는 `isIdle: () => false` 로 해야** —
+agent_end 시점에 런이 아직 active 라는 현실(1차 e2e 에서 발견한 queuedDraft 함정)을 반영해야 한다. 설정을 다시 쓰는
+시나리오는 **쓰기 전에** sleep(60ms) — mtimeMs 해상도 충돌로 캐시가 안 갱신되는 flaky 실측(12-16).

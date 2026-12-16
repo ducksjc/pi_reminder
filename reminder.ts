@@ -469,8 +469,16 @@ export default function (pi: ExtensionAPI) {
 
 	// pi 는 turn_end 핸들러 dispatch 직후 _pendingCustomMessages 를 flush 한다 (agent-session.js:809).
 	// 그래서 여기서 queued 를 비우면 다음 tick 이 다시 보낼 수 있다. entries 는 건드리지 않는다(반환값 없음).
-	pi.on("turn_end", async () => {
+	pi.on("turn_end", async (_event, ctx) => {
 		queuedDraft = undefined;
+		// 경계 체크를 매 턴에도 한다: goal 모드처럼 런이 수십 분 이어지면 agent_end가 세션 끝까지
+		// 오지 않아 경계 발화가 30분~2시간 지연된다(12-16 전사 감사). turn_end 직후에 pi 가
+		// _pendingCustomMessages 를 flush 하므로 이 지점의 주입은 같은 런의 턴 경계에 붙고 요청은 0건.
+		try {
+			checkThresholds(ctx);
+		} catch (err) {
+			ctx_notify(`reminder threshold check error: ${(err as Error).message}`);
+		}
 	});
 
 	pi.on("agent_settled", async () => {
